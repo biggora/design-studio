@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { constantTimeCompare } from "@/lib/sync-auth";
+import type { ListingChanges } from "@/lib/listing-changes";
 
 /** `listing.extra` keys carrying a Redbubble product mockup, and the `designs.props` key each fills
  * (only while that key is empty). */
@@ -71,6 +72,7 @@ export type IngestResult = {
   listing: DesignListing;
   created: { design: boolean; listing: boolean };
 };
+export type IngestMutationResult = IngestResult & { changes: ListingChanges };
 export type ListingLookup = { sha256: string } | { sourceImageId: number };
 
 /** One entry of PUT /api/v1/designs/cdn-image: identifiers (at least one) plus the mockup array. */

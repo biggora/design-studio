@@ -14,7 +14,7 @@ import {mapDataToConfig} from "@/lib/config";
 import {ConfigProp} from "@/types/config";
 import {Design} from "@/types/design";
 import {designSlugBase} from "@/lib/slug";
-import {IngestInput, IngestResult, IngestDesign, DesignListing, ListingLookup, ListingsError, ListingPlatform, CdnImage, CdnImageItem, CdnImageLookup, CdnImageResult} from "@/lib/listings";
+import {IngestInput, IngestMutationResult, IngestDesign, DesignListing, ListingLookup, ListingsError, ListingPlatform, CdnImage, CdnImageItem, CdnImageLookup, CdnImageResult} from "@/lib/listings";
 import {getDesignCdnImageMySQL, setDesignCdnImageMySQL} from "@/utils/cdn-image-database";
 import {ingestListingMySQL, ingestDesignResponse, mysqlListingResponse} from "@/utils/listings-database";
 import {SocialPost, SocialPostFilters, SocialPostIngestInput, SocialPostIngestResult, SocialPostList, SocialPostTarget, SocialSummaryFilters, SocialSummaryRow} from "@/lib/social-posts";
@@ -1693,16 +1693,19 @@ async function fetchEarliestListingAt(designs: Design[]): Promise<Record<string,
     return earliest;
 }
 
-export async function ingestListing(input: IngestInput): Promise<IngestResult> {
+export async function ingestListing(input: IngestInput): Promise<IngestMutationResult> {
     if (getProvider() === "mysql") return ingestListingMySQL(getMySQLPool(), input);
     if (!process.env.SUPABASE_SERVICE_ROLE_KEY) {
         throw new ListingsError(503, "NOT_CONFIGURED", "SUPABASE_SERVICE_ROLE_KEY is required for listings ingest");
     }
-    const {data, error} = await getSupabase().rpc("ingest_design_listing", {
+    const {data, error} = await getSupabase().rpc("ingest_design_listing_with_changes", {
         payload: input,
         slug_base: designSlugBase(input.design.title, input.design.sourceImageId),
     });
     if (error) {
+        if (error.code === "PGRST202") {
+            throw new ListingsError(503, "NOT_CONFIGURED", "Listing change tracking requires migration 019");
+        }
         if (error.code === "P0001" || error.code === "23505") {
             let details: unknown = error.details;
             try { details = JSON.parse(error.details); } catch { /* Postgres may return plain text. */ }
@@ -1710,7 +1713,7 @@ export async function ingestListing(input: IngestInput): Promise<IngestResult> {
         }
         throw new Error("Failed to ingest listing", {cause: error});
     }
-    return data as IngestResult;
+    return data as IngestMutationResult;
 }
 
 async function socialRpc<T>(name: string, args: Record<string, unknown>): Promise<T> {

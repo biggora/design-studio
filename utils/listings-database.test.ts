@@ -3,7 +3,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFileSync } from "node:fs";
 import mysql from "mysql2/promise";
-import { CdnImageItem, CdnImageResult, IngestInput, IngestResult, parseIngestInput } from "@/lib/listings";
+import { CdnImageItem, CdnImageResult, IngestInput, IngestMutationResult, parseIngestInput } from "@/lib/listings";
+import { listingChanges } from "@/lib/listing-changes";
 import { designSlugBase } from "@/lib/slug";
 import { ingestListingMySQL } from "@/utils/listings-database";
 import { getDesignCdnImageMySQL, setDesignCdnImageMySQL } from "@/utils/cdn-image-database";
@@ -46,9 +47,9 @@ describe.skipIf(!runDbTests).each(["postgres", "mysql"] as const)("listings tran
   const execute = async (sql: string) => {
     if (provider === "postgres") await pgSql(sql); else await pool.query(sql);
   };
-  const ingest = async (body: IngestInput): Promise<IngestResult> => {
+  const ingest = async (body: IngestInput): Promise<IngestMutationResult> => {
     if (provider === "mysql") return ingestListingMySQL(pool, body);
-    return JSON.parse(await pgSql(`SET ROLE service_role; SELECT public.ingest_design_listing(${sqlString(JSON.stringify(body))}::jsonb, ${sqlString(designSlugBase(body.design.title, body.design.sourceImageId))})`));
+    return JSON.parse(await pgSql(`SET ROLE service_role; SELECT public.ingest_design_listing_with_changes(${sqlString(JSON.stringify(body))}::jsonb, ${sqlString(designSlugBase(body.design.title, body.design.sourceImageId))})`));
   };
   const designs = () => query("SELECT * FROM designs");
   const listings = () => query("SELECT * FROM design_listings");
@@ -70,6 +71,8 @@ describe.skipIf(!runDbTests).each(["postgres", "mysql"] as const)("listings tran
       await pgSql(readFileSync("init/migrations/008_design_cdn_image_api_postgres.sql", "utf8"));
       await pgSql(readFileSync("init/migrations/018_ingest_collections_postgres.sql", "utf8"));
       await pgSql(readFileSync("init/migrations/018_ingest_collections_postgres.sql", "utf8"));
+      await pgSql(readFileSync("init/migrations/019_listing_changes_postgres.sql", "utf8"));
+      await pgSql(readFileSync("init/migrations/019_listing_changes_postgres.sql", "utf8"));
       await pgSql("GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;");
     } else {
       pool = mysql.createPool({ host: "127.0.0.1", port: Number(process.env.LISTINGS_MYSQL_PORT || 33316), user: "root", password: "listings-test", database: "listings_test", dateStrings: true, multipleStatements: true });
@@ -93,6 +96,40 @@ describe.skipIf(!runDbTests).each(["postgres", "mysql"] as const)("listings tran
     const [saved] = await designs();
     expect(saved).toMatchObject({ source: "pod-studio", keywords: "space,cat", backgroundColor: "#000000", externalLink: input().listing.url });
     expect(await listings()).toHaveLength(1);
+    expect(listingChanges(result.changes)).toEqual({ designChanged: true, listingChanged: true, collectionsChanged: false });
+  });
+  it("reports a retry as unchanged and preserves both timestamps, including concurrent retries", async () => {
+    const body = input();
+    await ingest(body);
+    const column = provider === "postgres" ? '"updatedAt"' : '`updatedAt`';
+    await execute(`UPDATE designs SET ${column} = '2026-01-01 00:00:00';`);
+    await execute(`UPDATE design_listings SET ${column} = '2026-01-01 00:00:00';`);
+    const designBefore = (await designs())[0];
+    const listingBefore = (await listings())[0];
+    for (const result of await Promise.all([ingest(body), ingest(body)])) {
+      expect(listingChanges(result.changes)).toEqual({ designChanged: false, listingChanged: false, collectionsChanged: false });
+    }
+    expect((await designs())[0].updatedAt).toEqual(designBefore.updatedAt);
+    expect((await listings())[0].updatedAt).toEqual(listingBefore.updatedAt);
+  });
+  it("distinguishes marketplace changes from changed mockups", async () => {
+    const body = input();
+    await ingest(body);
+    body.listing.url += "?ref=changed";
+    expect(listingChanges((await ingest(body)).changes)).toEqual({ designChanged: false, listingChanged: true, collectionsChanged: false });
+    body.design.cdnImage = cdnImage;
+    expect(listingChanges((await ingest(body)).changes)).toEqual({ designChanged: true, listingChanged: false, collectionsChanged: false });
+    expect(listingChanges((await ingest(body)).changes)).toEqual({ designChanged: false, listingChanged: false, collectionsChanged: false });
+  });
+  it("does not report discarded design fields or reordered JSON as storefront changes", async () => {
+    const body = input();
+    body.listing.extra = { a: 1, b: { c: 2, d: 3 } };
+    await ingest(body);
+    body.design.title = "Ignored replacement title";
+    body.design.tags = ["ignored replacement tags"];
+    body.design.backgroundColor = "#FFFFFF";
+    body.listing.extra = { b: { d: 3, c: 2 }, a: 1 };
+    expect(listingChanges((await ingest(body)).changes)).toEqual({ designChanged: false, listingChanged: false, collectionsChanged: false });
   });
   it("adds collections and curated props alongside platform links, with idempotent repeats", async () => {
     await execute(`INSERT INTO collections (id, ${provider === "postgres" ? '"externalId"' : '`externalId`'}, title) VALUES ('10000000-0000-4000-8000-000000000001', '1', 'Pets'), ('10000000-0000-4000-8000-000000000002', '2', 'Programming')`);
@@ -102,8 +139,11 @@ describe.skipIf(!runDbTests).each(["postgres", "mysql"] as const)("listings tran
     const tp = input();
     tp.design.collections = ["Programming"];
     tp.listing = {platform: "teepublic", account: "teepublic:main", externalId: "123", url: "https://www.teepublic.com/t-shirt/123-space-cat"};
-    await ingest(tp);
-    await ingest(tp);
+    const added = await ingest(tp);
+    expect(added.changes.collectionsBefore).toEqual(["Pets"]);
+    expect(added.changes.collectionsAfter).toEqual(["Pets", "Programming"]);
+    expect(listingChanges(added.changes)).toEqual({ designChanged: true, listingChanged: true, collectionsChanged: true });
+    expect(listingChanges((await ingest(tp)).changes)).toEqual({ designChanged: false, listingChanged: false, collectionsChanged: false });
     const [saved] = await designs();
     const props = typeof saved.props === "string" ? JSON.parse(saved.props) : saved.props;
     expect(saved.collection).toBe("Pets");
@@ -399,6 +439,8 @@ describe.skipIf(!runDbTests).each(["postgres", "mysql"] as const)("listings tran
     await expect(pgSql("SET ROLE anon; SELECT * FROM design_listings")).rejects.toThrow(/permission denied/i);
     await expect(pgSql("SET ROLE anon; SELECT ingest_design_listing('{}', 'x')")).rejects.toThrow(/permission denied/i);
     await expect(pgSql("SET ROLE authenticated; SELECT ingest_design_listing('{}', 'x')")).rejects.toThrow(/permission denied/i);
+    await expect(pgSql("SET ROLE anon; SELECT ingest_design_listing_with_changes('{}', 'x')")).rejects.toThrow(/permission denied/i);
+    await expect(pgSql("SET ROLE authenticated; SELECT ingest_design_listing_with_changes('{}', 'x')")).rejects.toThrow(/permission denied/i);
     expect(await pgSql("SET ROLE anon; SELECT count(url) FROM design_listings")).toBe("0");
     await expect(pgSql("SET ROLE anon; INSERT INTO design_listings DEFAULT VALUES")).rejects.toThrow(/permission denied/i);
   });

@@ -12,5 +12,6 @@ Remove-Item Env:LISTINGS_TEST_DATABASES
 docker compose -p design-studio-listings-test -f tests/listings/compose.yml down -v
 ```
 
-The tests replay migration 018 twice and verify additive collection assignments, stable primary
-labels, platform properties, idempotent repeats, and full rollback on an unknown title.
+The tests replay migrations 018 and 019 twice and verify additive collection assignments,
+stable primary labels, platform properties, concurrent idempotent retries with stable
+timestamps, transaction change snapshots, and full rollback on an unknown title.

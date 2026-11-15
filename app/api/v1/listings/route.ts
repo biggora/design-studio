@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { revalidateCatalogPages } from "@/lib/catalog-revalidation";
+import { revalidateListingPages } from "@/lib/listing-revalidation";
 import { ingestListing, getDesignListings } from "@/utils/database";
 import {
   authorizeListingsRequest, ListingsError, listingsErrorResponse,
@@ -22,8 +22,8 @@ export async function POST(request: Request) {
     return listingsErrorResponse(new ListingsError(400, "VALIDATION", "Invalid JSON body"));
   }
   try {
-    const result = await ingestListing(parseIngestInput(body));
-    revalidateCatalogPages();
+    const { changes, ...result } = await ingestListing(parseIngestInput(body));
+    await revalidateListingPages(changes);
     return NextResponse.json(result, {
       status: result.created.listing ? 201 : 200, headers: { "Cache-Control": "no-store" },
     });

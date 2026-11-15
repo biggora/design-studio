@@ -1,8 +1,13 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { ListingsError } from "@/lib/listings";
 
-const { ingest, lookup, revalidate } = vi.hoisted(() => ({ ingest: vi.fn(), lookup: vi.fn(), revalidate: vi.fn() }));
-vi.mock("@/utils/database", () => ({ ingestListing: ingest, getDesignListings: lookup }));
+const { ingest, lookup, revalidate, fetchDesigns } = vi.hoisted(() => ({
+  ingest: vi.fn(), lookup: vi.fn(), revalidate: vi.fn(), fetchDesigns: vi.fn(),
+}));
+vi.mock("@/utils/database", () => ({
+  ingestListing: ingest, getDesignListings: lookup, fetchDesigns,
+  getSiteConfig: vi.fn().mockResolvedValue({ giftPages: [], collectionPages: [] }),
+}));
 vi.mock("next/cache", () => ({ revalidatePath: revalidate }));
 import { POST, GET } from "@/app/api/v1/listings/route";
 
@@ -23,11 +28,20 @@ const result = {
   listing: { id: "listing-id", ...body().listing, title: null, tags: null, thumbnailUrl: null, publishedAt: "2026-10-07T08:10:00.000Z", extra: null },
   created: { design: true, listing: true },
 };
+const storedDesign = { ...result.design, keywords: "cat", active: true, collection: "Pets", props: {} };
+const changes = {
+  before: null, after: storedDesign, listingBefore: null, listingAfter: result.listing,
+  collectionsBefore: [], collectionsAfter: ["Pets"],
+};
+const unchanged = {
+  ...changes, before: storedDesign, listingBefore: result.listing, collectionsBefore: ["Pets"],
+};
 
 beforeEach(() => {
   vi.stubEnv("LISTINGS_API_TOKEN", "test-token");
   vi.clearAllMocks();
-  ingest.mockResolvedValue(result);
+  ingest.mockResolvedValue({ ...result, changes });
+  fetchDesigns.mockResolvedValue({ designs: [storedDesign], total: 1 });
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -111,7 +125,7 @@ describe("listings responses", () => {
     const input = { ...body(), design: { ...body().design, collections: ["Pets"] } };
     expect((await POST(request(input))).status).toBe(500);
     expect(revalidate).not.toHaveBeenCalled();
-    ingest.mockResolvedValue({ ...result, created: { design: false, listing: false } });
+    ingest.mockResolvedValue({ ...result, changes: unchanged, created: { design: false, listing: false } });
     expect((await POST(request(input))).status).toBe(200);
     expect(ingest).toHaveBeenCalledTimes(2);
   });
@@ -160,11 +174,12 @@ describe("listings responses", () => {
     expect(ingest).toHaveBeenCalledWith(zazzleBody);
   });
   it("returns 200 for an idempotent repeat", async () => {
-    ingest.mockResolvedValue({ ...result, created: { design: false, listing: false } });
+    ingest.mockResolvedValue({ ...result, changes: unchanged, created: { design: false, listing: false } });
     expect((await POST(request())).status).toBe(200);
+    expect(revalidate).not.toHaveBeenCalled();
   });
   it("passes the four mockups in cdnImage through and returns them in the design (POST round-trip)", async () => {
-    ingest.mockResolvedValue({ ...result, design: { ...result.design, cdnImage } });
+    ingest.mockResolvedValue({ ...result, changes, design: { ...result.design, cdnImage } });
     const input = { ...body(), design: { ...body().design, cdnImage } };
     const response = await POST(request(input));
     expect(response.status).toBe(201);
@@ -172,7 +187,7 @@ describe("listings responses", () => {
     expect((await response.json()).design.cdnImage).toEqual(cdnImage);
   });
   it("revalidates on a repeat whose only change is cdnImage and returns it in the design", async () => {
-    ingest.mockResolvedValue({ ...result, created: { design: false, listing: false }, design: { ...result.design, cdnImage } });
+    ingest.mockResolvedValue({ ...result, changes: { ...unchanged, after: { ...storedDesign, cdnImage } }, created: { design: false, listing: false }, design: { ...result.design, cdnImage } });
     const response = await POST(request({
       ...body(),
       design: { ...body().design, cdnImage },

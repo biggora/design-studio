@@ -2,10 +2,11 @@ import mysql from "mysql2/promise";
 import { randomUUID } from "node:crypto";
 import { designSlugBase, uniqueSlug } from "@/lib/slug";
 import {
-  DesignListing, IngestDesign, IngestInput, IngestResult, ListingsError, MOCKUP_EXTRA_PROPS,
+  DesignListing, IngestDesign, IngestInput, IngestMutationResult, ListingsError, MOCKUP_EXTRA_PROPS,
 } from "@/lib/listings";
 import { normalizeCdnImageMockups } from "@/lib/image";
 import { curatedCollectionTitles } from "@/lib/collections";
+import { listingChanges } from "@/lib/listing-changes";
 
 type DesignRow = IngestDesign & {
   source: string | null;
@@ -35,7 +36,7 @@ export function mysqlListingResponse(row: mysql.RowDataPacket): DesignListing {
   };
 }
 
-export async function ingestListingMySQL(pool: mysql.Pool, input: IngestInput): Promise<IngestResult> {
+export async function ingestListingMySQL(pool: mysql.Pool, input: IngestInput): Promise<IngestMutationResult> {
   const connection = await pool.getConnection();
   const { design: d, listing: l } = input;
   const query = async (sql: string, values: unknown[] = []) => {
@@ -78,6 +79,11 @@ export async function ingestListingMySQL(pool: mysql.Pool, input: IngestInput): 
       [target] = await query("SELECT * FROM designs WHERE id = ?", [id]) as (mysql.RowDataPacket & DesignRow)[];
     }
     const design = target!;
+    const memberships = async () => (await query(
+      "SELECT DISTINCT c.title FROM design_collections dc JOIN collections c ON c.id = dc.collectionId WHERE dc.designId = ? ORDER BY c.title",
+      [design.id],
+    )).map(row => row.title as string);
+    const collectionsBefore = await memberships();
     const [existing] = await query("SELECT * FROM design_listings WHERE platform = ? AND externalId = ? FOR UPDATE", [l.platform, l.externalId]);
     if (existing && existing.designId !== design.id) conflict("Listing belongs to another design", { designId: design.id, listingDesignId: existing.designId });
     const accounts = await query("SELECT id FROM design_listings WHERE designId = ? AND platform = ? AND account = ? AND externalId <> ? FOR UPDATE", [design.id, l.platform, l.account, l.externalId]);
@@ -132,10 +138,25 @@ export async function ingestListingMySQL(pool: mysql.Pool, input: IngestInput): 
     );
     const [savedDesign] = await query("SELECT * FROM designs WHERE id = ?", [design.id]);
     const [savedListing] = await query("SELECT * FROM design_listings WHERE id = ?", [listingId]);
+    const changes = {
+      before: newDesign ? null : design as unknown as Record<string, unknown>, after: savedDesign,
+      listingBefore: existing ?? null, listingAfter: savedListing,
+      collectionsBefore, collectionsAfter: await memberships(),
+    };
+    const changed = listingChanges(changes);
+    if (!changed.designChanged && !changed.collectionsChanged) {
+      await connection.query("UPDATE designs SET updatedAt = ? WHERE id = ?", [changes.before!.updatedAt, design.id]);
+      savedDesign.updatedAt = changes.before!.updatedAt;
+    }
+    if (!changed.listingChanged) {
+      await connection.query("UPDATE design_listings SET updatedAt = ? WHERE id = ?", [existing.updatedAt, listingId]);
+      savedListing.updatedAt = existing.updatedAt;
+    }
     await connection.commit();
     return {
       design: ingestDesignResponse(savedDesign as mysql.RowDataPacket & IngestDesign),
       listing: mysqlListingResponse(savedListing), created: { design: newDesign, listing: !existing },
+      changes,
     };
   } catch (error) {
     await connection.rollback();
